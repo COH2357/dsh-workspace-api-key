@@ -41,6 +41,20 @@ const STATE = {
   sessionControllerAvailable: true,
   statePath: '/tmp/state.json',
   search: { apiChannel: false, defaultRef: 'DEEPSEEK_API_KEY_SEARCH', defaultConfigured: false, officialRef: 'DEEPSEEK_API_KEY', officialShared: true, ownedConfigured: false, syncCount: 0 },
+  auxiliary: {
+    available: true,
+    shared: { automatic: true, provider: null, model: null, candidates: [] },
+    tasks: [
+      { id: 'session-title', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+      { id: 'translation', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+      { id: 'timeline-report', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+      { id: 'auto-review', source: 'primary', kind: 'primary', provider: null, model: null, usesAccountToken: false, managedByPlugin: null },
+    ],
+    warnings: [{
+      code: 'auxiliary-account-token', level: 'info',
+      taskIds: ['session-title', 'translation', 'timeline-report'], automatic: true, fixed: false,
+    }],
+  },
   hiddenBlankDirs: [],
   workspaces: [{
     id: 'ws-1', path: '/work/alpha', title: 'alpha', kind: 'workspace',
@@ -123,6 +137,9 @@ const enText = stringsOf(enPage.component({ back: () => {}, sessions: undefined 
 check('English system-default card', enText.has('System default'), JSON.stringify([...enText].slice(0, 8)))
 check('English test button', enText.has('Test connection'))
 check('English billing subtitle', enText.has('Per-workspace and per-session billing'))
+check('English auxiliary model card', enText.has('Auxiliary models and billing') && enText.has('Session titles') && enText.has('Auto review'))
+check('English auxiliary account-token warning', enText.has('Tries the DeepSeek account token first')
+  && [...enText].some((text) => text.includes('open Settings → Models and set the shared auxiliary model')))
 check('English copy has no Chinese', ![...enText].some((text) => /[\u4e00-\u9fff]/.test(text)), [...enText].filter((text) => /[\u4e00-\u9fff]/.test(text)).slice(0, 5))
 
 const zhRows = load(null)

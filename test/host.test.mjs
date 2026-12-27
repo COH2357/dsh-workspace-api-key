@@ -10,6 +10,7 @@
 import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 // 必须在 import 插件之前设好：状态文件位置在模块加载后按 env 解析。
 const TMP = mkdtempSync(join(tmpdir(), 'wsk-test-'))
@@ -69,10 +70,23 @@ const credentials = {
 
 let currentCwd
 let currentSession
+/** 模拟宿主 AgentRegistry 的 initiator ALS；翻译桥接会真实验证 withInitiator 路径。 */
+const initiatorStore = new AsyncLocalStorage()
+function fakeInitiator() {
+  if (currentCwd === undefined) return undefined
+  return { session: { id: currentSession, header: { cwd: currentCwd } } }
+}
 const agents = {
   currentInitiator() {
-    if (currentCwd === undefined) return undefined
-    return { session: { id: currentSession, header: { cwd: currentCwd } } }
+    return initiatorStore.getStore() ?? fakeInitiator()
+  },
+  get(sessionId) {
+    const row = SESSION_ROWS.find((item) => item.sessionId === sessionId)
+    if (row === undefined) return undefined
+    return { session: { id: row.sessionId, header: { cwd: row.cwd } } }
+  },
+  withInitiator(agent, operation) {
+    return initiatorStore.run(agent, operation)
   },
 }
 
@@ -86,6 +100,7 @@ const SESSION_ROWS = [
       values: {
         title: 'alpha 的会话一',
         modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' }, next: null },
+        tokenUsage: { uncachedInputTokens: 1000, outputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 0 },
       },
     },
   },
@@ -97,15 +112,32 @@ const SESSION_ROWS = [
       values: {
         title: 'alpha 的会话二',
         modelSelection: { lastUsed: null, next: { provider: 'other-provider', model: 'some-model' } },
+        tokenUsage: { uncachedInputTokens: 2000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 10 },
       },
     },
   },
-  { sessionId: 'session-3', cwd: DIR_BARE, updatedAt: 10, projections: { values: { title: '未分组会话' } } },
+  {
+    sessionId: 'session-3',
+    cwd: DIR_BARE,
+    updatedAt: 10,
+    projections: {
+      values: {
+        title: '未分组会话',
+        tokenUsage: { uncachedInputTokens: 300, outputTokens: 30, cacheReadTokens: 20, cacheWriteTokens: 0 },
+      },
+    },
+  },
   {
     sessionId: 'session-9',
     cwd: WS_B,
     updatedAt: 5,
-    projections: { values: { title: 'beta 的会话', modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-chat' } } } },
+    projections: {
+      values: {
+        title: 'beta 的会话',
+        modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-chat' } },
+        tokenUsage: { uncachedInputTokens: 500, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      },
+    },
   },
 ]
 
@@ -170,6 +202,17 @@ const webCalls = []
 /** 记录插件对官方设置的改写，验证「同步到官方插件」确实发生。 */
 const settingsUpdates = []
 let settingsRevision = 0
+/** 0.4.0 辅助模型设置：共享默认 automatic + 每项任务偏好。测试里可直接改写。 */
+let auxSettings = {
+  shared: {
+    model: 'automatic',
+    candidates: [
+      { provider: 'deepseek-account', model: 'deepseek-flash' },
+      { provider: 'deepseek-official', model: 'deepseek-flash' },
+    ],
+  },
+  tasks: { 'session-title': {}, translation: {}, 'timeline-report': {}, 'auto-review': {} },
+}
 const web = {
   async search(request) {
     // 新版官方 provider 解析的是 searchApiKeyEnv（计费模型下的自有 ref）；
@@ -186,6 +229,7 @@ const web = {
 }
 
 const errorListeners = []
+const streamListeners = []
 const llm = {
   adapters: new Map([
     [
@@ -228,6 +272,12 @@ const settings = {
         fetchApiKeyEnv: webSettings.fetchApiKeyEnv,
       }, revision: settingsRevision },
       { ns: 'web-search-deepseek', value: { apiKeyEnv: webSettings.apiKeyEnv }, revision: settingsRevision },
+      { ns: 'auxiliary-model', value: auxSettings.shared, revision: settingsRevision },
+      ...Object.entries(auxSettings.tasks).map(([id, value]) => ({
+        ns: `auxiliary-model-${id}`,
+        value,
+        revision: settingsRevision,
+      })),
     ]
   },
   /** 插件保存搜索默认 key 时会把官方两套搜索插件的 apiKeyEnv 指过来（volatile 字段）。 */
@@ -252,6 +302,24 @@ const settings = {
   },
 }
 
+/** 模拟 translator 服务：LLM options 没有 sessionId，取 key 发生在 await 之后。 */
+const translator = {
+  async translate(spec) {
+    await Promise.resolve()
+    const hit = await credentials.resolve('DEEPSEEK_API_KEY')
+    return { text: hit?.value, sessionId: spec?.sessionId, provider: spec?.provider }
+  },
+}
+
+/** 模拟冷会话查询：翻译的会话可能不在 live sessions 中，只能按 id 读持久化 header。 */
+const sessionQuery = {
+  async listSessions(signal, ids) {
+    const known = new Map([['session-cold-beta', { header: { id: 'session-cold-beta', cwd: WS_B } }]])
+    if (Array.isArray(ids)) return ids.map((id) => known.get(id)).filter((item) => item !== undefined)
+    return [...known.values()]
+  },
+}
+
 const effects = []
 const ctx = {
   get(name) {
@@ -265,6 +333,8 @@ const ctx = {
       case 'settings': return settings
       case 'sessionController': return sessionControllerRef
       case 'sessions': return sessionsServiceRef
+      case 'translator': return translator
+      case 'sessionQuery': return sessionQuery
       default: return undefined
     }
   },
@@ -273,8 +343,14 @@ const ctx = {
     effects.push({ dispose, label })
     return dispose
   },
-  on(event, handler) {
+  inject(names, callback) {
+    const available = Array.isArray(names) && names.every((name) => ctx.get(name) !== undefined)
+    if (available) callback(ctx)
+    return () => {}
+  },
+  on(event, handler, options) {
     if (event === 'agent/request-error') errorListeners.push(handler)
+    if (event === 'llm/stream') streamListeners.push({ handler, options })
     return () => {}
   },
 }
@@ -557,7 +633,7 @@ currentSession = undefined
 
 console.log('\n[21] /state 列出会话行、生效层级与不匹配标记')
 const snapshotBody = (await callRoute('/state', 'GET')).body
-eq('状态版本升到 3', snapshotBody.storeVersion, 3)
+eq('状态版本升到 4', snapshotBody.storeVersion, 4)
 check('返回插件版本（界面据此判断宿主是否已重启）', typeof snapshotBody.pluginVersion === 'string' && snapshotBody.pluginVersion.length > 0, String(snapshotBody.pluginVersion))
 eq('会话探针报告行数', snapshotBody.sessionProbe?.count, SESSION_ROWS.length)
 eq('会话探针报告可用', snapshotBody.sessionProbe?.available, true)
@@ -988,6 +1064,236 @@ webSettings.searchProvider = 'deepseek-official'
 webSettings.fetchProvider = 'http'
 webSettings.apiKeyEnv = 'DEEPSEEK_API_KEY'
 currentCwd = undefined
+
+console.log('\n[41] 0.4.0 会话上下文桥接：llm/stream 的真实异步消费')
+// 会话级 key 重新配一把，用于验证「没有 Agent ALS 时，仅凭 options.sessionId 也能取对 key」。
+await callRoute('/set', 'POST', {
+  scope: 'session', sessionId: 'session-1', path: WS_A,
+  key: 'sk-bridge-session', provider: 'deepseek-official',
+})
+currentCwd = undefined
+currentSession = undefined
+const bridgeListener = streamListeners[streamListeners.length - 1]
+check('注册了 llm/stream 会话桥接监听', bridgeListener !== undefined && typeof bridgeListener.handler === 'function')
+eq('llm/stream 监听是全局的', bridgeListener?.options?.global, true)
+eq('llm/stream 监听排在最前', bridgeListener?.options?.prepend, true)
+
+function keyStream() {
+  return (async function* () {
+    // 真正取 key 发生在第一次 next() 之后，而且中间有 await：只包 next() 的返回值不够。
+    await Promise.resolve()
+    const hit = await credentials.resolve('DEEPSEEK_API_KEY')
+    yield hit?.value
+  })()
+}
+const bridgedOne = bridgeListener.handler({ sessionId: 'session-1' }, keyStream)
+const bridgedOneValues = []
+for await (const value of bridgedOne) bridgedOneValues.push(value)
+eq('流里异步取到会话级 key', bridgedOneValues[0], 'sk-bridge-session')
+const bridgedTwo = bridgeListener.handler({ sessionId: 'session-2', model: 'deepseek-flash' }, keyStream)
+const bridgedTwoValues = []
+for await (const value of bridgedTwo) bridgedTwoValues.push(value)
+eq('另一个会话不串 key（落到 alpha 工作区 key）', bridgedTwoValues[0], 'sk-alpha-1234567890')
+
+// 并发交错消费：两个会话的流同时 next()，ALS 不能互相覆盖。
+const concurrentOne = bridgeListener.handler({ sessionId: 'session-1' }, keyStream)
+const concurrentTwo = bridgeListener.handler({ sessionId: 'session-2' }, keyStream)
+const [firstChunk, secondChunk] = await Promise.all([concurrentOne.next(), concurrentTwo.next()])
+eq('并发流 A 取到会话级 key', firstChunk.value, 'sk-bridge-session')
+eq('并发流 B 取到工作区 key', secondChunk.value, 'sk-alpha-1234567890')
+await Promise.all([concurrentOne.return?.(), concurrentTwo.return?.()])
+
+// 无会话 id 的流不注入上下文，保持旧行为。
+const noSession = bridgeListener.handler({}, keyStream)
+const noSessionValues = []
+for await (const value of noSession) noSessionValues.push(value)
+eq('没有 sessionId 时沿用 Agent/默认行为', noSessionValues[0], 'sk-default')
+
+console.log('\n[42] 0.4.0 翻译桥接：withInitiator + 冷会话 ALS 兜底')
+await callRoute('/set', 'POST', {
+  scope: 'session', sessionId: 'session-1', path: WS_A,
+  key: 'sk-bridge-session', provider: 'deepseek-official',
+})
+const translatedHot = await translator.translate({ sessionId: 'session-1', provider: 'llm' })
+eq('翻译（live Agent）取到会话级 key', translatedHot.text, 'sk-bridge-session')
+await callRoute('/set', 'POST', {
+  scope: 'session', sessionId: 'session-ghost', path: WS_A,
+  key: 'sk-ghost-session', provider: 'deepseek-official',
+})
+const translatedCold = await translator.translate({ sessionId: 'session-ghost', provider: 'llm' })
+eq('翻译（没有 live Agent 的会话）也能取到会话级 key', translatedCold.text, 'sk-ghost-session')
+const translatedColdWorkspace = await translator.translate({ sessionId: 'session-cold-beta', provider: 'llm' })
+eq('冷会话按持久化 header 找到工作区，取到工作区 key', translatedColdWorkspace.text, 'sk-beta-workspace-1')
+await callRoute('/set', 'POST', { scope: 'session', sessionId: 'session-ghost', useDefault: true })
+eq('翻译桥接保留了 this/返回值', translatedHot.sessionId, 'session-1')
+eq('翻译桥接保留了 provider 参数', translatedHot.provider, 'llm')
+
+console.log('\n[43] 0.4.0 辅助模型路由提示')
+let auxSnapshot = (await callRoute('/state', 'GET')).body.auxiliary
+check('状态里带 auxiliary 摘要', auxSnapshot !== undefined && auxSnapshot.available === true)
+check('自动候选首选账号令牌时给出提示',
+  (auxSnapshot?.warnings ?? []).some((warning) => warning.code === 'auxiliary-account-token'),
+  JSON.stringify(auxSnapshot?.warnings))
+const auxTitle = auxSnapshot.tasks.find((task) => task.id === 'session-title')
+eq('会话标题首选自动候选人', auxTitle?.source, 'automatic')
+eq('会话标题首选账号路由', auxTitle?.provider, 'deepseek-account')
+eq('会话标题提示使用账号令牌', auxTitle?.usesAccountToken, true)
+eq('账号路由不受本插件管理', auxTitle?.managedByPlugin, false)
+const auxReview = auxSnapshot.tasks.find((task) => task.id === 'auto-review')
+eq('自动审查默认跟随主模型', auxReview?.kind, 'primary')
+check('状态里不包含任何明文 key', JSON.stringify(auxSnapshot).includes('sk-bridge-session') === false)
+
+// 把共用辅助模型固定到 DeepSeek API、翻译跟随主模型 → 不再提示账号令牌。
+auxSettings = {
+  shared: { model: { provider: 'deepseek-official', model: 'deepseek-flash' }, candidates: [] },
+  tasks: {
+    'session-title': {},
+    translation: { model: 'primary' },
+    'timeline-report': {},
+    'auto-review': {},
+  },
+}
+auxSnapshot = (await callRoute('/state', 'GET')).body.auxiliary
+eq('固定 DeepSeek API 后不再提示账号令牌', auxSnapshot.warnings.length, 0)
+const fixedAux = auxSnapshot.tasks.find((task) => task.id === 'session-title')
+eq('固定路由来源标记为 fixed', fixedAux?.source, 'fixed')
+eq('固定路由是 DeepSeek API', fixedAux?.provider, 'deepseek-official')
+eq('DeepSeek API 路由由插件管理', fixedAux?.managedByPlugin, true)
+eq('翻译任务可单独跟随主模型', auxSnapshot.tasks.find((task) => task.id === 'translation')?.kind, 'primary')
+
+// 单个任务显式固定到账号：这是明确选择，提示升级为 warn。
+auxSettings.tasks['timeline-report'] = { model: { provider: 'deepseek-account', model: 'deepseek-flash' } }
+auxSnapshot = (await callRoute('/state', 'GET')).body.auxiliary
+const explicitWarning = auxSnapshot.warnings.find((warning) => warning.code === 'auxiliary-account-token')
+check('单个任务显式固定账号也会提示', explicitWarning !== undefined)
+eq('显式固定账号的提示级别为 warn', explicitWarning?.level, 'warn')
+eq('显式固定账号标记 fixed', explicitWarning?.fixed, true)
+eq('只有时间线报告受此提示影响', JSON.stringify(explicitWarning?.taskIds), JSON.stringify(['timeline-report']))
+
+// 空候选数组是显式配置：宿主会自动回退主模型，不能误报成默认的账号候选。
+auxSettings = {
+  shared: { model: 'automatic', candidates: [] },
+  tasks: { 'session-title': {}, translation: {}, 'timeline-report': {}, 'auto-review': {} },
+}
+auxSnapshot = (await callRoute('/state', 'GET')).body.auxiliary
+eq('空候选数组不再给出账号提示', auxSnapshot.warnings.length, 0)
+eq('空候选数组按回退主模型显示', auxSnapshot.tasks.find((task) => task.id === 'session-title')?.source, 'primary-fallback')
+auxSettings = {
+  shared: {
+    model: 'automatic',
+    candidates: [
+      { provider: 'deepseek-account', model: 'deepseek-flash' },
+      { provider: 'deepseek-official', model: 'deepseek-flash' },
+    ],
+  },
+  tasks: { 'session-title': {}, translation: {}, 'timeline-report': {}, 'auto-review': {} },
+}
+
+console.log('\n[44] 0.4.0 用量与计费统计：token 聚合、分组、定价与校验')
+const statsBefore = await callRoute('/stats', 'GET')
+eq('/stats 返回 200', statsBefore.status, 200)
+eq('未定价时费用为 null（不伪造 0）', statsBefore.body.totals?.cost, null)
+eq('未定价时统计为未定价会话数', statsBefore.body.totals?.unpricedSessions, 4)
+eq('统计到 4 个有 token 用量的会话', statsBefore.body.totals?.sessionCount, 4)
+eq('统计到 3 个目录组', statsBefore.body.totals?.groupCount, 3)
+eq('未缓存输入汇总', statsBefore.body.totals?.usage?.uncachedInputTokens, 3800)
+eq('输出 token 汇总', statsBefore.body.totals?.usage?.outputTokens, 380)
+eq('缓存读 token 汇总', statsBefore.body.totals?.usage?.cacheReadTokens, 70)
+eq('缓存写 token 汇总', statsBefore.body.totals?.usage?.cacheWriteTokens, 10)
+eq('token 总量不重复计缓存', statsBefore.body.totals?.totalTokens, 4260)
+const statsAlpha = statsBefore.body.groups?.find((group) => group.title === 'alpha')
+eq('alpha 组有 2 个会话', statsAlpha?.sessionCount, 2)
+check('alpha 组带当前生效 key 掩码', typeof statsAlpha?.keyMasked === 'string' && statsAlpha.keyMasked.includes('…'), statsAlpha?.keyMasked)
+const statsS1 = statsAlpha?.sessions?.find((session) => session.sessionId === 'session-1')
+eq('会话级覆盖在统计里标为 session', statsS1?.level, 'session')
+eq('统计里的会话 key 掩码不泄漏明文', statsS1?.keyMasked, 'sk-bri…sion')
+const statsS2 = statsAlpha?.sessions?.find((session) => session.sessionId === 'session-2')
+eq('同组会话没有覆盖时落到工作区', statsS2?.level, 'workspace')
+check('/stats 不含明文 key', !JSON.stringify(statsBefore.body).includes('sk-bridge-session')
+  && !JSON.stringify(statsBefore.body).includes('sk-alpha-1234567890'))
+check('统计模型列表包含出现过的模型',
+  (statsBefore.body.models ?? []).some((model) => model.key === 'deepseek-official/deepseek-flash'))
+
+const partialPricing = await callRoute('/pricing', 'POST', {
+  currency: '¥',
+  default: { input: '2' },
+  models: {},
+})
+eq('只填一项单价 → 400', partialPricing.status, 400)
+check('400 提示要求填全四项', String(partialPricing.body.error).includes('四项'), partialPricing.body.error)
+const negativePricing = await callRoute('/pricing', 'POST', {
+  currency: '¥',
+  default: { input: '-1', cacheRead: '0', cacheWrite: '0', output: '0' },
+  models: {},
+})
+eq('负单价 → 400', negativePricing.status, 400)
+
+const savedPricing = await callRoute('/pricing', 'POST', {
+  currency: '¥',
+  default: { input: '2', cacheRead: '0.5', cacheWrite: '3', output: '8' },
+  models: {},
+})
+eq('保存默认单价成功', savedPricing.body.ok, true)
+eq('currency 回显', savedPricing.body.currency, '¥')
+eq('单价按数字保存', savedPricing.body.pricing?.default?.input, 2)
+const approx = (actual, expected, eps = 1e-9) => typeof actual === 'number' && Math.abs(actual - expected) <= eps
+check('默认单价下总费用≈0.010705', approx(savedPricing.body.totals?.cost, 0.010705, 1e-9),
+  String(savedPricing.body.totals?.cost))
+check('默认单价下 alpha 组费用≈0.008455', approx(statsAlpha && savedPricing.body.groups.find((g) => g.title === 'alpha')?.cost, 0.008455, 1e-9),
+  String(savedPricing.body.groups.find((g) => g.title === 'alpha')?.cost))
+eq('所有会话都能被定价', savedPricing.body.totals?.unpricedSessions, 0)
+check('费用估算标记为 default 单价',
+  savedPricing.body.groups.flatMap((group) => group.sessions).every((session) => session.priceSource === 'default'))
+
+const modelPricing = await callRoute('/pricing', 'POST', {
+  models: { 'deepseek-official/deepseek-flash': { input: '1', cacheRead: '0', cacheWrite: '0', output: '1' } },
+})
+eq('保存模型专属单价成功', modelPricing.body.ok, true)
+const modelS1 = modelPricing.body.groups.find((group) => group.title === 'alpha')
+  ?.sessions.find((session) => session.sessionId === 'session-1')
+check('会话 1 使用模型专属单价（0.0011）', approx(modelS1?.cost, 0.0011, 1e-12), String(modelS1?.cost))
+eq('会话 1 标记使用 model 单价', modelS1?.priceSource, 'model')
+eq('模型专属单价键', modelS1?.priceKey, 'deepseek-official/deepseek-flash')
+check('模型专属单价覆盖后总费用≈0.00898', approx(modelPricing.body.totals?.cost, 0.00898, 1e-9),
+  String(modelPricing.body.totals?.cost))
+const defaultStill = modelPricing.body.groups.find((group) => group.title === 'beta')?.sessions?.[0]
+eq('没有专属单价的模型继续用默认单价', defaultStill?.priceSource, 'default')
+check('模型专属单价只影响匹配的模型', modelPricing.body.models.find((m) => m.key === 'deepseek-official/deepseek-flash')?.pricedSessions === 1)
+
+// 没有 tokenUsage 投影的会话：不参与费用汇总，但覆盖率里如实报告。
+SESSION_ROWS.push({ sessionId: 'session-no-usage', cwd: WS_A, updatedAt: 1, projections: { values: { title: '没有用量投影' } } })
+const coverageStats = await callRoute('/stats', 'GET')
+eq('没有用量投影的会话不进入统计', coverageStats.body.totals?.sessionCount, 4)
+eq('覆盖率报告缺少用量投影的行数', coverageStats.body.coverage?.withoutUsage, 1)
+SESSION_ROWS.pop()
+
+// 子代理会话的用量归到父会话，同时不增加可见会话数。
+SESSION_ROWS.push({
+  sessionId: 'session-sub-1',
+  parentSessionId: 'session-1',
+  origin: 'subagent',
+  cwd: WS_A,
+  updatedAt: 2,
+  projections: {
+    values: {
+      title: '子代理',
+      tokenUsage: { uncachedInputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    },
+  },
+})
+const subStats = await callRoute('/stats', 'GET')
+eq('子代理用量不新增会话行', subStats.body.totals?.sessionCount, 4)
+const subS1 = subStats.body.groups.find((group) => group.title === 'alpha')
+  ?.sessions.find((session) => session.sessionId === 'session-1')
+eq('子代理用量并入父会话的未缓存输入', subS1?.usage?.uncachedInputTokens, 1100)
+eq('子代理用量并入父会话的输出', subS1?.usage?.outputTokens, 110)
+eq('子代理行数在覆盖率中可见', subStats.body.coverage?.subagents, 1)
+SESSION_ROWS.pop()
+
+// 状态文件里能读到定价；再次 GET /state 不应把定价塞进失败路径。
+const persisted = JSON.parse((await import('node:fs')).readFileSync(statePath, 'utf8'))
+eq('定价已落盘到 state', persisted.pricing?.currency, '¥')
+eq('落盘状态版本为 4', persisted.version, 4)
 
 // ───────────────────────────── 收尾 ─────────────────────────────
 

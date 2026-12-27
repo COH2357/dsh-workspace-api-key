@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-api-key",
-  "version": "0.3.1",
-  "description": "A DeepSeek Harness plugin that binds a separate DeepSeek API key to each workspace, or to a single session, so the spend of one key stays with the sessions you choose.",
+  "version": "0.4.0",
+  "description": "A DeepSeek Harness plugin that binds a separate DeepSeek API key to each workspace or session, shows auxiliary-model billing routes, and aggregates token usage with optional cost estimates.",
   "type": "module",
   "license": "MIT",
   "author": "COH2357",

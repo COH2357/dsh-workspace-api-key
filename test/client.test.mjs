@@ -192,6 +192,21 @@ function textOf(node) {
   return own.filter((s) => s !== '').join(' ')
 }
 
+/**
+ * 读取「渲染后」的文本。
+ *
+ * textOf 走的是原始 props.children：对普通宿主元素够用，但嵌套函数组件
+ * （例如 0.4.0 的辅助模型卡片、设置二级菜单里的统计页）渲染前的节点在 props
+ * 里看不到子内容。这里走 render() 产出的 children，测试断言才和用户看到的一致。
+ */
+function renderedText(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string') return node
+  if (Array.isArray(node)) return node.map(renderedText).join(' ')
+  if (typeof node !== 'object') return String(node)
+  return renderedText(node.children ?? node.props?.children)
+}
+
 function byClass(node, className) {
   return flatten(node).filter((n) => typeof n.props?.className === 'string'
     && n.props.className.split(/\s+/).includes(className))
@@ -492,6 +507,7 @@ function snapshot() {
   }
   // 搜索通道总览 + 每个目录的同步标记（宿主 /state 的真实字段）。
   out.search = searchState
+  if (auxState !== null) out.auxiliary = auxState
   for (const ws of [...(out.workspaces ?? []), ...(out.ungrouped ?? [])]) {
     ws.searchSync = searchSyncPaths.includes(ws.path)
   }
@@ -572,6 +588,74 @@ let searchState = {
 }
 /** 勾了「同步搜索 API」的目录（宿主按规范化路径存）。 */
 let searchSyncPaths = []
+/** 0.4.0 主面板读取的辅助模型摘要；默认不出现，便于旧宿主/旧测试保持原样。 */
+let auxState = null
+/** 0.4.0 设置二级菜单里的统计响应。 */
+let statsState = {
+  ok: true,
+  generatedAt: '2026-12-27T00:00:00.000Z',
+  currency: '¥',
+  pricing: {
+    currency: '¥',
+    default: { input: 2, cacheRead: 0.5, cacheWrite: 3, output: 8 },
+    models: { 'deepseek-official/deepseek-flash': { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 } },
+  },
+  models: [
+    {
+      key: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash',
+      sessions: 1, usage: { uncachedInputTokens: 1000, outputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 0 },
+      totalTokens: 1150, pricedSessions: 1,
+    },
+    {
+      key: 'other-provider/some-model', provider: 'other-provider', model: 'some-model',
+      sessions: 1, usage: { uncachedInputTokens: 2000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 10 },
+      totalTokens: 2210, pricedSessions: 1,
+    },
+  ],
+  groups: [
+    {
+      path: WS_A, title: 'alpha', kind: 'workspace', level: 'workspace', effectiveRef: REF_A,
+      keyMasked: MASK_WS_A, usage: { uncachedInputTokens: 3000, outputTokens: 300, cacheReadTokens: 50, cacheWriteTokens: 10 },
+      totalTokens: 3360, cost: 0.00673, pricedSessions: 2, unpricedSessions: 0, sessionCount: 2,
+      sessions: [
+        {
+          sessionId: 'session-1', title: '会话一', cwd: WS_A, updatedAt: 9,
+          provider: 'deepseek-official', model: 'deepseek-flash',
+          usage: { uncachedInputTokens: 1000, outputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 0 },
+          totalTokens: 1150, level: 'session', effectiveRef: REF_S1, keyMasked: MASK_S1,
+          cost: 0.0011, priceSource: 'model', priceKey: 'deepseek-official/deepseek-flash',
+        },
+        {
+          sessionId: 'session-2', title: '会话二', cwd: WS_A, updatedAt: 8,
+          provider: 'other-provider', model: 'some-model',
+          usage: { uncachedInputTokens: 2000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 10 },
+          totalTokens: 2210, level: 'workspace', effectiveRef: REF_A, keyMasked: MASK_WS_A,
+          cost: 0.00563, priceSource: 'default',
+        },
+      ],
+    },
+    {
+      path: DIR_U, title: 'loose', kind: 'directory', level: 'default', effectiveRef: 'DEEPSEEK_API_KEY',
+      keyMasked: MASK_DEFAULT, usage: { uncachedInputTokens: 300, outputTokens: 30, cacheReadTokens: 20, cacheWriteTokens: 0 },
+      totalTokens: 350, cost: 0.00085, pricedSessions: 1, unpricedSessions: 0, sessionCount: 1,
+      sessions: [
+        {
+          sessionId: 'session-3', title: '会话三', cwd: DIR_U, updatedAt: 3,
+          provider: 'deepseek-official', model: 'deepseek-flash',
+          usage: { uncachedInputTokens: 300, outputTokens: 30, cacheReadTokens: 20, cacheWriteTokens: 0 },
+          totalTokens: 350, level: 'default', effectiveRef: 'DEEPSEEK_API_KEY', keyMasked: MASK_DEFAULT,
+          cost: 0.00085, priceSource: 'default',
+        },
+      ],
+    },
+  ],
+  totals: {
+    usage: { uncachedInputTokens: 3300, outputTokens: 330, cacheReadTokens: 70, cacheWriteTokens: 10 },
+    totalTokens: 3710, sessionCount: 3, groupCount: 2, cost: 0.00758,
+    pricedSessions: 3, unpricedSessions: 0, partialCost: false,
+  },
+  coverage: { rows: 4, withoutUsage: 1, zeroUsage: 0, subagents: 0, source: 'sessionController' },
+}
 
 globalThis.window.fetch = async (url, init) => {
   const path = String(url).replace('/wsk-api', '')
@@ -634,6 +718,11 @@ globalThis.window.fetch = async (url, init) => {
       : body.path === WS_A ? REF_A : body.path === WS_B ? REF_B : REF_U)
     delete invalid[ref]
     payload = snapshot()
+  } else if (path === '/stats') {
+    payload = statsState
+  } else if (path === '/pricing') {
+    // 测试只验证请求体和保存后的重渲染；单价回写由宿主套件覆盖。
+    payload = statsState
   } else payload = { ok: false, error: `unknown ${path}` }
 
   return { ok: true, status: 200, async json() { return payload } }
@@ -1213,6 +1302,117 @@ searchState = {
 }
 searchSyncPaths = []
 await mount(page)
+
+console.log('\n[32] 0.4.0 主面板：辅助模型路由与账号令牌提示')
+auxState = {
+  available: true,
+  shared: { automatic: true, provider: null, model: null, candidates: [
+    { provider: 'deepseek-account', model: 'deepseek-flash' },
+    { provider: 'deepseek-official', model: 'deepseek-flash' },
+  ] },
+  tasks: [
+    { id: 'session-title', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+    { id: 'translation', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+    { id: 'timeline-report', source: 'automatic', kind: 'account', provider: 'deepseek-account', model: 'deepseek-flash', usesAccountToken: true, managedByPlugin: false },
+    { id: 'auto-review', source: 'primary', kind: 'primary', provider: null, model: null, usesAccountToken: false, managedByPlugin: null },
+  ],
+  warnings: [{
+    code: 'auxiliary-account-token', level: 'info',
+    taskIds: ['session-title', 'translation', 'timeline-report'], automatic: true, fixed: false,
+  }],
+}
+await mount(page)
+const auxText = renderedText(tree)
+check('主面板出现辅助模型与计费卡片', auxText.includes('辅助模型与计费'), auxText.slice(0, 500))
+check('列出会话标题/翻译/时间线报告/自动审查', ['会话标题', '翻译', '时间线报告', '自动审查'].every((label) => auxText.includes(label)), auxText.slice(0, 1000))
+check('自动候选账号路由显示为会先尝试账号令牌', auxText.includes('会先尝试 DeepSeek 账号令牌'), auxText.slice(0, 1200))
+check('自动审查显示跟随主模型', auxText.includes('跟随主模型'), auxText.slice(0, 1200))
+check('账号令牌提示说明不经过插件', auxText.includes('不经过本插件') && auxText.includes('无法按工作区'), auxText.slice(0, 1800))
+check('提示给出改为 DeepSeek API 的操作指引', auxText.includes('设置 → 模型') && auxText.includes('deepseek-official'), auxText.slice(0, 1800))
+check('主面板不暴露明文 key', !auxText.includes('sk-alpha-secret'))
+auxState = null
+await mount(page)
+
+console.log('\n[33] 0.4.0 设置二级菜单：用量与计费统计页')
+calls.length = 0
+await mount(settingsEntry)
+check('设置页有两个二级菜单按钮',
+  findButton(tree, '常规与入口') !== undefined && findButton(tree, '用量与计费统计') !== undefined)
+check('默认停在常规页，不请求 /stats', !calls.some((call) => call.path === '/stats'), JSON.stringify(calls.map((call) => call.path)))
+const usageTab = findButton(tree, '用量与计费统计')
+click(usageTab)
+await settle()
+await settle()
+await settle()
+check('点二级菜单后请求 /stats', calls.some((call) => call.path === '/stats'), JSON.stringify(calls.map((call) => call.path)))
+const statsText = renderedText(tree)
+check('统计页显示全部时间累计标题', statsText.includes('用量与计费统计（全部时间累计）'), statsText.slice(0, 500))
+check('统计页明确不是供应商账单', statsText.includes('不是供应商账单') && statsText.includes('不内置价格'), statsText.slice(0, 900))
+check('统计表表头完整', ['工作区 / 会话', '当前生效 key', '未缓存输入', '缓存读', '缓存写', '输出', '合计 tokens', '估算费用'].every((label) => statsText.includes(label)), statsText.slice(0, 1500))
+check('统计表按工作区分组并列出会话', ['alpha（工作区）', '会话一', '会话二', 'loose（未分组目录）', '会话三'].every((label) => statsText.includes(label)), statsText.slice(0, 1800))
+check('统计表显示 token 数值与分组总计', ['1,000', '2,000', '3,360', '3,710'].every((value) => statsText.includes(value)), statsText.slice(0, 2200))
+check('统计表显示估算费用', ['¥0.0011', '¥0.00673', '¥0.00758'].every((value) => statsText.includes(value)), statsText.slice(0, 2800))
+check('总计明确会话数和目录数', statsText.includes('共 3 个会话，2 个目录组'), statsText.slice(0, 1600))
+check('表格显示当前生效 key 掩码但不含明文', statsText.includes(MASK_S1) && !statsText.includes('sk-ses…ne-1-sk'), statsText.slice(0, 1500))
+check('有默认单价与模型专属单价输入', statsText.includes('默认单价') && statsText.includes('deepseek-official / deepseek-flash'), statsText.slice(0, 2200))
+const rateInputs = flatten(tree).filter((node) => node.type === 'input' && node.props?.['data-rate-scope'] !== undefined)
+check('模型单价可编辑（默认四项 + 两个模型各四项）', rateInputs.length === 12, String(rateInputs.length))
+const defaultRateInput = flatten(tree).find((node) => node.type === 'input'
+  && node.props?.['data-rate-scope'] === 'default' && node.props?.['data-rate-field'] === 'input')
+check('默认单价回填为 2', defaultRateInput?.props?.value === '2', String(defaultRateInput?.props?.value))
+const modelRateInput = flatten(tree).find((node) => node.type === 'input'
+  && node.props?.['data-rate-scope'] === 'deepseek-official/deepseek-flash' && node.props?.['data-rate-field'] === 'output')
+check('模型专属单价回填为 1', modelRateInput?.props?.value === '1', String(modelRateInput?.props?.value))
+const blankModelRateInput = flatten(tree).find((node) => node.type === 'input'
+  && node.props?.['data-rate-scope'] === 'other-provider/some-model' && node.props?.['data-rate-field'] === 'input')
+check('没有专属单价的模型留空（继承默认）', blankModelRateInput?.props?.value === '', String(blankModelRateInput?.props?.value))
+
+// 修改默认单价与货币符号后保存：请求体必须是完整四项，空模型行不写入覆盖。
+const currencyInput = flatten(tree).find((node) => node.type === 'input' && node.props?.['data-rate-currency'] === 'true')
+currencyInput.props.onChange({ target: { value: '$' } })
+defaultRateInput.props.onChange({ target: { value: '3' } })
+await settle()
+calls.length = 0
+const saveRatesButton = findButton(tree, '保存单价并重新估算')
+check('有保存单价按钮', saveRatesButton !== undefined)
+click(saveRatesButton)
+await settle()
+await settle()
+const pricingCall = calls.find((call) => call.path === '/pricing')
+check('保存发出 /pricing', pricingCall !== undefined, JSON.stringify(calls.map((call) => call.path)))
+eq('保存时带上新的货币符号', pricingCall?.body?.currency, '$')
+eq('保存时带上完整默认单价', JSON.stringify(pricingCall?.body?.default), JSON.stringify({ input: 3, cacheRead: 0.5, cacheWrite: 3, output: 8 }))
+eq('保存时带上模型专属单价', JSON.stringify(pricingCall?.body?.models), JSON.stringify({ 'deepseek-official/deepseek-flash': { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 } }))
+await settle()
+check('保存成功后给出提示', renderedText(tree).includes('单价已保存'), renderedText(tree).slice(-1200))
+
+console.log('\n[34] 0.4.0 统计页：未定价时不伪造费用')
+const pricedStats = statsState
+statsState = {
+  ...pricedStats,
+  pricing: {
+    currency: '¥',
+    default: { input: null, cacheRead: null, cacheWrite: null, output: null },
+    models: {},
+  },
+  groups: pricedStats.groups.map((group) => ({
+    ...group,
+    cost: null,
+    pricedSessions: 0,
+    unpricedSessions: group.sessionCount,
+    sessions: group.sessions.map((session) => ({ ...session, cost: null, priceSource: null })),
+  })),
+  totals: { ...pricedStats.totals, cost: null, pricedSessions: 0, unpricedSessions: 3, partialCost: false },
+}
+await mount(settingsEntry)
+click(findButton(tree, '用量与计费统计'))
+await settle()
+await settle()
+await settle()
+const unpricedText = renderedText(tree)
+check('未定价时总计显示破折号而不是 ¥0', unpricedText.includes('费用：—（还没有完整单价）'), unpricedText.slice(0, 1800))
+check('未定价时表格费用列显示破折号', byClass(tree, 'wsk-table').length === 1 && unpricedText.includes('—'), unpricedText.slice(0, 1200))
+statsState = pricedStats
 
 console.log(`\n${checks - failures}/${checks} 通过`)
 if (failures > 0) {
