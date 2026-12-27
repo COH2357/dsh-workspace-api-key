@@ -53,6 +53,12 @@ The new host introduces two auxiliary-task context gaps; 0.4.0 addresses them as
 
 0.4.0 still collects only `registration.adapter.dependencies.options().apiKeyEnv` (the official DeepSeek adapters) and the default ref. A pi-ai custom provider configured through "Add model provider" has no `dependencies` shape, so the plugin does not intercept it by workspace. If such a provider also points `apiKeyEnv` at `DEEPSEEK_API_KEY`, the workspace override may still reach it. This is a known 0.4.0 boundary; full provider-scoped isolation is deferred to a later release. Do not configure a DeepSeek workspace key for a non-DeepSeek custom provider.
 
+### 0.4.1 fixes
+
+- **Misidentified workspaces (a 0.4.0 regression)**: a 0.4.0-rc.1 `WorkspaceEntity` no longer exposes `path`; its directory lives in the environment named by `defaultEnvironmentId`. 0.4.0 read only `entity.path`, so every registered workspace was filtered out: the panel showed "Workspaces (0)", existing workspace overrides appeared under stale settings, and every session fell into "Ungrouped directories". 0.4.1 resolves the main directory through `registry.environments.mainDirectory(entity.defaultEnvironmentId)` and keeps compatibility with the older `entity.path` shape.
+- **Stale-configuration labels**: a directory that still exists but is no longer a registered workspace is labelled "Unregistered workspace"; "Directory no longer exists" is reserved for a directory that is actually missing.
+- **Usage table layout**: the table is now four columns: workspace/session, token breakdown, total, and estimated cost. Each session's token breakdown is a 2×2 grid (uncached input, cache read, cache write, output); numeric columns use tabular numerals and do not wrap, and narrow viewports scroll horizontally. The Settings page also gained the same `.wsk` style root as the main panel, so tabs, cards, and buttons no longer lose the theme styles.
+
 ## How it works
 
 Host half (`lib/index.js`):
@@ -112,7 +118,7 @@ The command forwards its arguments to pnpm inside the profile directory, so the 
 pnpm add dsh-workspace-api-key          # or: npm install dsh-workspace-api-key
 ```
 
-Pin a version with `dsh-workspace-api-key@0.4.0`, or install straight from the repository with `dsh-workspace-api-key@github:COH2357/dsh-workspace-api-key` (a git-hosted plugin is built from source on install).
+Pin a version with `dsh-workspace-api-key@0.4.1`, or install straight from the repository with `dsh-workspace-api-key@github:COH2357/dsh-workspace-api-key` (a git-hosted plugin is built from source on install).
 
 Then add `"dsh-workspace-api-key"` to `dsh.profile.bundles` in that profile's `package.json` and restart DSH. For local development, use a link instead:
 
@@ -123,15 +129,15 @@ Then add `"dsh-workspace-api-key"` to `dsh.profile.bundles` in that profile's `p
 ## Tests
 
 ```sh
-node test/host.test.mjs           # 270 assertions
-node test/client.test.mjs         # 211 assertions
+node test/host.test.mjs           # 278 assertions
+node test/client.test.mjs         # 215 assertions
 node test/client-billing.test.mjs # 8 assertions (new billing model)
 node test/client-i18n.test.mjs    # 9 assertions (Chinese/English UI)
 ```
 
 Neither main suite needs a running DSH process. The host suite drives `apply()` against a mock context (fake `credentials`, `workspaceRegistry`, `agents`, `sessionController`, `sessions`, `webServer`, stubbed `fetch`) and covers ref derivation, the session → workspace → default cascade, workspace matching, redirecting a second adapter's `apiKeyEnv`, clearing back to the default, 401/402/429/5xx classification, the loopback and origin checks, state persistence, the session probe including the `{items}` envelope, the live-session fallback, and subagent and blank sessions being hidden, and the search scope with a stand-in `web` service and a stand-in settings service: the legacy route keeping the chat cascade, the new provider keeping its own key, the workspace switch taking over, a session key outranking both, the panel's own search default key being used and cleared, the three search warnings, and the search connection test. The client suite loads `lib/client.js` through a minimal `window.__ModuleLoader__` plus a small React runtime, renders the panel and the overlay, and asserts slot registration, the first render, session expand/collapse, per-session saving and testing, sessions recovered from the browser-side store when the host has none (with `displayTitle` winning and subagent sessions hidden), the ungrouped-directory card, the stale and mismatch prompts, the "go configure" hand-off, graceful degradation without a session list, back-navigation when `ctx.get('layout')` only becomes available after the plugin was applied, and the search UI: the switch on every workspace row, the `/wsk-api/search-sync` call it makes, the warning banner, and the usage dialog. `client-billing.test.mjs` covers the new billing model — no legacy search UI, the official-settings entry, and the unified-key notice — and `client-i18n.test.mjs` checks the English dictionary plus the new auxiliary-model copy (9 assertions).
 
-New 0.4.0 host assertions cover: an `llm/stream` consumes asynchronously and resolves the pinned session key during `next()`, concurrent streams do not cross keys, and a missing `sessionId` keeps the old behaviour; translation's live-Agent `withInitiator` path, cold-session ALS, and persisted-header lookup; auxiliary-model default / fixed / empty-candidate routing summaries and the account-token notice; `tokenUsage` aggregation, subagent folding, missing-projection coverage, `null` cost when unpriced, default and model-specific rates, all-four-fields validation, and state persistence. New browser assertions cover the auxiliary-model card, the two Settings tabs, workspace/session grouping and cost display in the stats table, rate field backfill, the save request body, and the `—` display when unpriced.
+New 0.4.0 host assertions cover: an `llm/stream` consumes asynchronously and resolves the pinned session key during `next()`, concurrent streams do not cross keys, and a missing `sessionId` keeps the old behaviour; translation's live-Agent `withInitiator` path, cold-session ALS, and persisted-header lookup; auxiliary-model default / fixed / empty-candidate routing summaries and the account-token notice; `tokenUsage` aggregation, subagent folding, missing-projection coverage, `null` cost when unpriced, default and model-specific rates, all-four-fields validation, and state persistence. New browser assertions cover the auxiliary-model card, the two Settings tabs, workspace/session grouping and cost display in the stats table, rate field backfill, the save request body, and the `—` display when unpriced. 0.4.1 adds regressions for the 0.4-shaped workspace entity (`defaultEnvironmentId` + `environments.mainDirectory`) through `/state`, `/set`, and `/resolve`, plus the Settings style root, four-column stats table structure, and the "Unregistered workspace" versus "Directory no longer exists" labels.
 
 ## Requirements and limits
 

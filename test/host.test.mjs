@@ -41,6 +41,7 @@ function eq(name, actual, expected) {
 const WS_A = 'C:\\work\\alpha'
 const WS_B = 'C:\\work\\beta'
 const WS_C = 'C:\\work\\gamma' // 没有专属 key 的工作区
+const WS_D = 'C:\\work\\delta' // 0.4.0 形状的工作区：实体只有 defaultEnvironmentId
 const DIR_ONLY = 'C:\\work\\loose' // 不是注册工作区，只是目录
 const DIR_BARE = 'C:\\work\\bare' // 从未配置过的目录
 
@@ -166,11 +167,20 @@ let sessionsServiceRef = {
 }
 
 const workspaceRegistry = {
+  // DSH 0.4.0-rc.1 的 WorkspaceRegistry.environments：目录不在实体上，
+  // 必须通过 defaultEnvironmentId → mainDirectory(id) 取。
+  environments: {
+    mainDirectory(id) {
+      if (id === 'env-delta') return WS_D
+      throw new Error(`unknown environment ${id}`)
+    },
+  },
   list() {
     return [
       { id: 'w-a', path: WS_A, title: 'alpha' },
       { id: 'w-b', path: WS_B, title: 'beta' },
       { id: 'w-c', path: WS_C, title: 'gamma' },
+      { id: 'w-d', title: 'delta', defaultEnvironmentId: 'env-delta' },
     ]
   },
 }
@@ -757,7 +767,7 @@ const noService = (await callRoute('/state', 'GET')).body
 eq('没有会话服务时也走兜底', noService.sessionProbe?.source, 'sessions')
 eq('没有会话服务时兜底行数为 1', noService.sessionProbe?.count, 1)
 eq('没有会话服务时控制器标记为不可用', noService.sessionControllerAvailable, false)
-check('没有会话服务时 /state 仍然正常返回工作区', (noService.workspaces?.filter((ws) => ws.kind === 'workspace')?.length ?? 0) === 3, String(noService.workspaces?.length))
+check('没有会话服务时 /state 仍然正常返回工作区', (noService.workspaces?.filter((ws) => ws.kind === 'workspace')?.length ?? 0) === 4, String(noService.workspaces?.length))
 sessionControllerRef = sessionController
 
 console.log('\n[27] sessionController 给不出会话 → 用宿主 live 会话服务兜底')
@@ -1294,6 +1304,25 @@ SESSION_ROWS.pop()
 const persisted = JSON.parse((await import('node:fs')).readFileSync(statePath, 'utf8'))
 eq('定价已落盘到 state', persisted.pricing?.currency, '¥')
 eq('落盘状态版本为 4', persisted.version, 4)
+
+console.log('\n[45] 0.4.0 工作区实体适配：defaultEnvironmentId → 环境主目录')
+const wsShapeSnap = (await callRoute('/state', 'GET')).body
+const delta = (wsShapeSnap.workspaces ?? []).find((ws) => ws.path === WS_D)
+eq('0.4 形状的工作区被识别为 workspace', delta?.kind, 'workspace')
+eq('0.4 工作区保留宿主标题', delta?.title, 'delta')
+check('0.4 工作区不再落进未分组目录', !(wsShapeSnap.ungrouped ?? []).some((ws) => ws.path === WS_D),
+  JSON.stringify((wsShapeSnap.ungrouped ?? []).map((ws) => ws.path)))
+eq('工作区索引数量包含 0.4 形状实体', wsShapeSnap.workspaceCount, 4)
+currentCwd = WS_D
+currentSession = undefined
+const deltaResolve = await callRoute('/resolve', 'GET')
+eq('/resolve 把 0.4 工作区认成已注册工作区', deltaResolve.body.workspace?.title, 'delta')
+const deltaSet = await callRoute('/set', 'POST', { path: WS_D, title: 'delta', key: 'sk-delta-key' })
+eq('0.4 工作区可以保存专属 key', deltaSet.body.workspaces?.find((ws) => ws.path === WS_D)?.configured, true)
+eq('0.4 工作区专属 key 能解析', (await credentials.resolve('DEEPSEEK_API_KEY'))?.value, 'sk-delta-key')
+check('0.4 工作区覆盖不再被当作失效配置',
+  !(deltaSet.body.workspaces ?? []).some((ws) => ws.kind === 'orphan' && ws.path === WS_D))
+currentCwd = undefined
 
 // ───────────────────────────── 收尾 ─────────────────────────────
 

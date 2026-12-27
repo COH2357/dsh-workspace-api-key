@@ -520,6 +520,7 @@ function snapshot() {
     for (const ws of out.workspaces) delete ws.sessions
   }
   if (probeOverride !== null) out.sessionProbe = probeOverride
+  if (extraOrphans.length > 0) out.workspaces = [...(out.workspaces ?? []), ...extraOrphans]
   return out
 }
 
@@ -590,6 +591,8 @@ let searchState = {
 let searchSyncPaths = []
 /** 0.4.0 主面板读取的辅助模型摘要；默认不出现，便于旧宿主/旧测试保持原样。 */
 let auxState = null
+/** 额外注入的失效覆盖项，用来验证「未注册工作区」与「目录已不存在」标签。 */
+let extraOrphans = []
 /** 0.4.0 设置二级菜单里的统计响应。 */
 let statsState = {
   ok: true,
@@ -1338,6 +1341,7 @@ calls.length = 0
 await mount(settingsEntry)
 check('设置页有两个二级菜单按钮',
   findButton(tree, '常规与入口') !== undefined && findButton(tree, '用量与计费统计') !== undefined)
+eq('设置页套用与主面板一致的样式根节点', tree?.props?.className, 'wsk')
 check('默认停在常规页，不请求 /stats', !calls.some((call) => call.path === '/stats'), JSON.stringify(calls.map((call) => call.path)))
 const usageTab = findButton(tree, '用量与计费统计')
 click(usageTab)
@@ -1349,6 +1353,9 @@ const statsText = renderedText(tree)
 check('统计页显示全部时间累计标题', statsText.includes('用量与计费统计（全部时间累计）'), statsText.slice(0, 500))
 check('统计页明确不是供应商账单', statsText.includes('不是供应商账单') && statsText.includes('不内置价格'), statsText.slice(0, 900))
 check('统计表表头完整', ['工作区 / 会话', '当前生效 key', '未缓存输入', '缓存读', '缓存写', '输出', '合计 tokens', '估算费用'].every((label) => statsText.includes(label)), statsText.slice(0, 1500))
+check('统计表改为分组卡片式列（名称 + Token 明细 + 合计 + 费用）',
+  statsText.includes('Token 用量（全部时间）') && byClass(tree, 'wsk-metrics').length === 5,
+  statsText.slice(0, 1200))
 check('统计表按工作区分组并列出会话', ['alpha（工作区）', '会话一', '会话二', 'loose（未分组目录）', '会话三'].every((label) => statsText.includes(label)), statsText.slice(0, 1800))
 check('统计表显示 token 数值与分组总计', ['1,000', '2,000', '3,360', '3,710'].every((value) => statsText.includes(value)), statsText.slice(0, 2200))
 check('统计表显示估算费用', ['¥0.0011', '¥0.00673', '¥0.00758'].every((value) => statsText.includes(value)), statsText.slice(0, 2800))
@@ -1413,6 +1420,28 @@ const unpricedText = renderedText(tree)
 check('未定价时总计显示破折号而不是 ¥0', unpricedText.includes('费用：—（还没有完整单价）'), unpricedText.slice(0, 1800))
 check('未定价时表格费用列显示破折号', byClass(tree, 'wsk-table').length === 1 && unpricedText.includes('—'), unpricedText.slice(0, 1200))
 statsState = pricedStats
+
+console.log('\n[35] 失效覆盖项标签：区分「未注册工作区」和「目录已不存在」')
+extraOrphans = [
+  {
+    id: undefined, path: 'C:\\work\\still-here', title: 'still-here', kind: 'orphan',
+    ref: 'DEEPSEEK_API_KEY_WS_1111111111111111', configured: true, exists: true,
+    keyMasked: 'sk-old…here', source: 'file', writable: true, invalid: null,
+    overrideProvider: 'deepseek-official', sessions: [],
+  },
+  {
+    id: undefined, path: 'C:\\work\\gone', title: 'gone', kind: 'orphan',
+    ref: 'DEEPSEEK_API_KEY_WS_2222222222222222', configured: true, exists: false,
+    keyMasked: 'sk-old…gone', source: 'file', writable: true, invalid: null,
+    overrideProvider: 'deepseek-official', sessions: [],
+  },
+]
+await mount(page)
+const orphanText = renderedText(tree)
+check('仍存在但未注册的覆盖显示「未注册工作区」', orphanText.includes('未注册工作区'), orphanText.slice(-900))
+check('真正不存在的目录才显示「目录已不存在」', orphanText.includes('目录已不存在'), orphanText.slice(-900))
+extraOrphans = []
+await mount(page)
 
 console.log(`\n${checks - failures}/${checks} 通过`)
 if (failures > 0) {

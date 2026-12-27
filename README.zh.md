@@ -53,6 +53,12 @@ DSH 0.4.0-rc.1 把 DeepSeek API Key 的授权收拢到新的 `deepseekAuth` 服�
 
 0.4.0 仍只收集 `registration.adapter.dependencies.options().apiKeyEnv`（官方 DeepSeek 适配器）与默认 ref。通过「添加模型提供商」配置的 pi-ai 自定义 provider 没有 `dependencies` 这一形状，因此不会被按工作区拦截；如果它的 `apiKeyEnv` 恰好也叫 `DEEPSEEK_API_KEY`，却可能被本插件的工作区覆盖影响。这属于 0.4.0 的已知边界，完整的 provider 维度隔离留到后续版本；不要把工作区的 DeepSeek Key 用于非 DeepSeek 的自定义 provider。
 
+### 0.4.1 修复
+
+- **工作区误识别（0.4.0 的回归）**：0.4.0-rc.1 的 `WorkspaceEntity` 不再暴露 `path`，目录改由 `defaultEnvironmentId` 指向的环境资源保存。0.4.0 只读 `entity.path`，结果所有已注册工作区都被过滤掉——面板出现「工作区 0」，已有工作区覆盖被列进「已失效的配置」，会话全部落到「未分组目录」。0.4.1 改为通过 `registry.environments.mainDirectory(entity.defaultEnvironmentId)` 取主目录，并保留旧版 `entity.path` 兼容。
+- **失效配置标签**：目录仍然存在、只是不再注册为工作区时显示「未注册工作区」；只有目录真的不存在才显示「目录已不存在」。
+- **统计页排版**：表格改成「工作区 / 会话 + Token 明细 + 合计 + 估算费用」四列；每个会话的 Token 明细用 2×2 小格展示（未缓存输入、缓存读、缓存写、输出），数字列使用等宽字体且不换行，窄屏可横向滚动。设置页也补上了与主面板一致的 `.wsk` 样式根节点，标签、卡片和按钮不再丢失主题样式。
+
 ## 实现方式
 
 宿主半边（`lib/index.js`）：
@@ -112,7 +118,7 @@ dsh plugin --profile web add dsh-workspace-api-key
 pnpm add dsh-workspace-api-key          # 或者：npm install dsh-workspace-api-key
 ```
 
-锁版本用 `dsh-workspace-api-key@0.4.0`；直接从仓库装则用 `dsh-workspace-api-key@github:COH2357/dsh-workspace-api-key`（git 来源的插件会在安装时现场构建）。
+锁版本用 `dsh-workspace-api-key@0.4.1`；直接从仓库装则用 `dsh-workspace-api-key@github:COH2357/dsh-workspace-api-key`（git 来源的插件会在安装时现场构建）。
 
 然后把 `"dsh-workspace-api-key"` 加进该 profile `package.json` 的 `dsh.profile.bundles`，重启 DSH。本地开发用 link 代替：
 
@@ -123,15 +129,15 @@ pnpm add dsh-workspace-api-key          # 或者：npm install dsh-workspace-api
 ## 测试
 
 ```sh
-node test/host.test.mjs           # 270 条断言
-node test/client.test.mjs         # 211 条断言
+node test/host.test.mjs           # 278 条断言
+node test/client.test.mjs         # 215 条断言
 node test/client-billing.test.mjs # 8 条断言（新版计费模型）
 node test/client-i18n.test.mjs    # 9 条断言（中英文界面）
 ```
 
 两个主套件都不需要启动 DSH。宿主套件用一个假 ctx（假的 `credentials`、`workspaceRegistry`、`agents`、`sessionController`、`sessions`、`sessionQuery`、`translator`、`webServer`，以及打桩的 `fetch`）驱动 `apply()`，覆盖 ref 派生、会话→工作区→默认的级联、工作区匹配、把第二个适配器的 `apiKeyEnv` 一起重定向、清回默认、401/402/429/5xx 的判定、回环与来源校验、状态落盘，以及会话探针（含 `{items}` 信封与 live 兜底）。浏览器套件通过一个极小的 `window.__ModuleLoader__` 与自制 React 运行时加载 `lib/client.js`，渲染出面板与覆盖层，断言槽注册、首屏渲染、会话折叠/展开、会话级保存与测试、宿主列不出会话时从浏览器端存储恢复会话（标题取 `displayTitle`、隐藏子代理会话与空会话、浏览器端只认识一部分会话时不挤掉宿主行）、会话列表服务晚于插件提供时的重试、未分组目录卡片、失效与不匹配提醒、「去配置」的交接、没有会话列表时的降级，以及 `ctx.get('layout')` 在插件 apply 之后才可用时返回键仍然有效。宿主套件还带一个假的 `web` 服务与假的设置服务，验证搜索作用域：旧通道沿用聊天层级、新版通道用它自己的 key、工作区开关接管、会话 key 压过两者、面板自己的搜索默认 key 生效与清除、三类搜索提醒，以及搜索连接测试。浏览器套件覆盖搜索相关界面：每个工作区行的「同步搜索 API」复选框、它发出的 `/wsk-api/search-sync`、提醒条与「使用说明」弹窗；`client-billing.test.mjs` 专门验证新版计费模型下面板不再出现旧搜索 UI、只给官方设置入口，以及统一搜索 key 的提示。i18n 套件（`client-i18n.test.mjs`，9 条断言）验证英文字典与新增辅助模型提示的英文文案。
 
-0.4.0 新增的宿主断言覆盖：`llm/stream` 流在异步 `next()` 时按固定会话取 key、并发流不串 key、没有 `sessionId` 时保持旧行为；翻译的 live Agent `withInitiator` 路径、冷会话 ALS 与持久化 header 查找；辅助模型默认 / 固定 / 空候选数组的路由摘要与账号令牌提示；`tokenUsage` 聚合、子代理并入父会话、缺失投影覆盖率、未定价返回 `null`、默认价与模型专属价、四项完整性校验与状态落盘。浏览器新增断言覆盖：辅助模型卡片、设置的两个二级标签、统计表分组与费用显示、单价回填、保存请求体、未定价时显示 `—`。
+0.4.0 新增的宿主断言覆盖：`llm/stream` 流在异步 `next()` 时按固定会话取 key、并发流不串 key、没有 `sessionId` 时保持旧行为；翻译的 live Agent `withInitiator` 路径、冷会话 ALS 与持久化 header 查找；辅助模型默认 / 固定 / 空候选数组的路由摘要与账号令牌提示；`tokenUsage` 聚合、子代理并入父会话、缺失投影覆盖率、未定价返回 `null`、默认价与模型专属价、四项完整性校验与状态落盘。浏览器新增断言覆盖：辅助模型卡片、设置的两个二级标签、统计表分组与费用显示、单价回填、保存请求体、未定价时显示 `—`。0.4.1 还增加了 0.4 形状工作区实体（`defaultEnvironmentId` + `environments.mainDirectory`）的识别、`/set` 与 `/resolve` 回归，以及设置页样式根节点、四列统计表结构和「未注册工作区 / 目录已不存在」标签区分。
 
 ## 要求与限制
 
